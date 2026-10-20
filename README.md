@@ -3,6 +3,16 @@
 Three wooden drums (10 faces each) turned by NEMA 11 steppers to show the weather.
 Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 
+## Simple component test (start here)
+
+`SimpleTest/SimpleTest.ino` is a bare-bones web page for poking each part by hand:
+- **Motors:** start forward or reverse, stop, go to a position in steps, set zero. Works on each motor or all together.
+- **Hall sensors:** live reading of each one.
+- **Outputs:** LED on/off and NeoPixel colours.
+- **Button:** shows whether it's pressed.
+
+It needs the **AccelStepper** library by Mike McCauley (*Tools → Manage Libraries*). Fill in your Wi-Fi details, upload, and open http://woodmotors.local/. 1600 steps = one full turn.
+
 ## Board won't connect or run code
 
 `BoardTest/BoardTest.ino` tests only the Feather itself. It uses the red LED, the

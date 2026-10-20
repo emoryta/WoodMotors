@@ -49,6 +49,9 @@ const float MAX_SPEED   = 3000;
 const float ACCEL       = 1000;   // steps per second per second
 const int   PIXEL_LEVEL = 40;     // NeoPixel brightness, 0..255
 
+// Set a motor to true if it turns the opposite way to the others.
+const bool REVERSE[3] = {false, false, false};   // motor 1, motor 2, motor 3
+
 AccelStepper motors[3] = {
   AccelStepper(AccelStepper::DRIVER, 12, 27),   // STEP, DIR
   AccelStepper(AccelStepper::DRIVER, 5, 19),
@@ -207,6 +210,7 @@ void setup() {
     motors[i].setMaxSpeed(speed);
     motors[i].setAcceleration(ACCEL);
     motors[i].setMinPulseWidth(5);
+    motors[i].setPinsInverted(REVERSE[i]);   // flips the DIR signal for that motor
   }
 
   WiFi.setHostname("woodmotors");

@@ -3,6 +3,41 @@
 Three wooden drums (10 faces each) turned by NEMA 11 steppers to show the weather.
 Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 
+## Board won't connect or run code
+
+`BoardTest/BoardTest.ino` tests only the Feather itself. It uses the red LED, the
+NeoPixel, the SW38 button and Serial Monitor, with no Wi-Fi and no libraries.
+Work down this list in order and stop at the first step that fails.
+
+**1. Disconnect everything.** Pull the Feather out of the breadboard, or unplug every wire from it, and connect only the USB cable.
+- Never have the buck converter's 5 V on the `USB` pin while the USB cable is plugged in. That ties two 5 V supplies together.
+- A wiring fault on the 3V rail can pull the board's own supply down.
+- Driver 1's STEP wire is on GPIO12, a pin the ESP32 reads at power-up. Some boards won't boot if it's pulled high at that moment.
+
+**2. Use a data cable.** Many USB cables only carry charge. Try a cable you know transfers data (one that works with a phone, for example). Plug straight into the computer, not through a hub.
+
+**3. Check that the computer sees a serial port.** Plug and unplug the board while you watch:
+- Windows: Device Manager → *Ports (COM & LPT)*. A new COM port should appear.
+- macOS: run `ls /dev/cu.*` in Terminal. Look for `cu.usbserial-…` or `cu.wchusbserial…`.
+- Linux: run `ls /dev/ttyACM* /dev/ttyUSB*`.
+
+If nothing appears with a known-good cable, install the driver for the board's USB-serial chip, a WCH CH9102 (search "WCH CH343 driver"), then reboot. If nothing appears and no light on the board comes on at all, the board may not be getting power.
+
+**4. Upload the board test.** In the Arduino IDE:
+- Choose *Tools → Board → esp32 → Adafruit Feather ESP32 V2*, and the port from step 3.
+- If the upload fails, set *Tools → Upload Speed* to **115200** and close anything else that might be using the port (another Serial Monitor, a slicer, other serial tools).
+- If you get "Failed to connect" or "Wrong boot mode": hold the board's BOOT button if it has one, tap RESET, release BOOT, then upload. SW38 is an ordinary user button, not BOOT.
+
+**5. Watch the board.**
+- Red LED comes on at start, then blinks once a second, and the NeoPixel cycles red/green/blue: the code is running.
+- Open Serial Monitor at **115200** baud and press RESET. You should see board info followed by an `alive` line every second. Type something and press Enter to check that the board can receive.
+- LED blinks but Serial Monitor is blank: the code is fine. Check the baud rate and port.
+- Upload succeeds but nothing happens: turn on *Tools → Erase All Flash Before Sketch Upload*, upload again, and look in Serial Monitor for repeating boot messages (a reboot loop).
+
+**6. Reconnect the project wiring one piece at a time,** starting with the buck converter (with the USB cable unplugged), then the 3V rail, then each driver. Re-run the test after each piece. The step where it breaks points to the fault. Also check the reset reason the board test prints:
+- `BROWNOUT` means the supply voltage dipped.
+- `CRASH` means the previous program crashed.
+
 ## Hardware test sketch
 
 `WoodMotors_HardwareTest/WoodMotors_HardwareTest.ino` checks every component and

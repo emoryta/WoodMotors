@@ -8,7 +8,8 @@ Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 `SimpleTest/SimpleTest.ino` is a bare-bones web page for poking each part by hand:
 - **Motors:** start forward or reverse, stop, go to a position in steps, set zero. Works on each motor or all together.
 - **Hall sensors:** live reading of each one.
-- **Outputs:** LED on/off and NeoPixel colours.
+- **Speed:** a slider for all motors, which takes effect even while they're moving.
+- **Outputs:** LED on/off. The NeoPixel shows status: orange for button, white for magnet, cyan for moving, green for idle on Wi-Fi, purple for access-point mode, blue blinking while connecting.
 - **Button:** shows whether it's pressed.
 
 It needs the **AccelStepper** library by Mike McCauley (*Tools → Manage Libraries*). Fill in your Wi-Fi details, upload, and open http://woodmotors.local/. 1600 steps = one full turn.

@@ -12,7 +12,8 @@
     * Web page at http://woodmotors.local/ shows the weather, what each drum
       shows, settings, drum health, system status and an event log.
     * The onboard NeoPixel shows status (colours below).
-    * Motors switch off between moves, so they stay cool.
+    * Motors switch off between moves to stay cool and save power (a setting on
+      the web page - turn it off to keep them holding the drums instead).
 
   Board:     Adafruit Feather ESP32 V2 (Espressif esp32 core 3.3.x)
   Libraries: AccelStepper (Mike McCauley), ArduinoJson 7.x (Benoit Blanchon)
@@ -240,6 +241,7 @@ volatile bool     fetching = false;
 volatile uint32_t nextFetchMs = 0;
 volatile uint32_t fetchOk = 0, fetchFail = 0;
 bool              settingsDirty = false;
+volatile bool     releaseIdle = true;    // switch the motors off between moves
 
 bool        driversOn = false;
 bool        apMode = false;
@@ -504,7 +506,7 @@ void updateDrivers(bool anyRun) {
   static uint32_t lastRunMs = 0;
   uint32_t now = millis();
   if (anyRun) lastRunMs = now;
-  bool want = anyRun || now - lastRunMs < IDLE_RELEASE_MS;
+  bool want = anyRun || !releaseIdle || now - lastRunMs < IDLE_RELEASE_MS;
   if (want == driversOn) return;
   digitalWrite(EN_PIN, want ? LOW : HIGH);
   driversOn = want;
@@ -718,6 +720,7 @@ void loadSettings() {
   useF = prefs.getBool("useF", DEFAULT_FAHRENHEIT);
   intervalMin = constrain((int)prefs.getUShort("interval", DEFAULT_INTERVAL_MIN), 1, 180);
   ledMode = (LedMode)min<uint8_t>(prefs.getUChar("led", LED_ACTIVITY), LED_OFF);
+  releaseIdle = prefs.getBool("release", true);
   String k = prefs.getString("apikey", "");
   keyFromWeb = k.length() > 0;
   if (keyFromWeb) strlcpy(apiKey, k.c_str(), sizeof(apiKey));
@@ -736,6 +739,7 @@ void saveSettingsIfDirty() {
   prefs.putBool("useF", useF);
   prefs.putUShort("interval", intervalMin);
   prefs.putUChar("led", ledMode);
+  prefs.putBool("release", releaseIdle);
   prefs.putString("apikey", keyFromWeb ? key : "");
 }
 
@@ -861,8 +865,9 @@ void printStatus() {
     if (o.havePass) Serial.printf(" | last drift %+ld", o.lastErr);
     Serial.println();
   }
-  Serial.printf("Wi-Fi: %s | motors %s | button %s | LED %s | NeoPixel %s\n",
+  Serial.printf("Wi-Fi: %s | motors %s (%s) | button %s | LED %s | NeoPixel %s\n",
                 apMode ? "own network" : (WiFi.isConnected() ? staSsid : "disconnected"), s.motorsOn ? "on" : "off",
+                releaseIdle ? "off between moves" : "always on",
                 buttonPressed ? "pressed" : "released", ledOn ? "on" : "off", pixelName);
   if (hwError[0]) Serial.printf("ERROR: %s\n", hwError);
   if (wxError[0]) Serial.printf("ERROR: %s\n", wxError);
@@ -877,6 +882,7 @@ void printHelp() {
   Serial.println("  units f|c         Fahrenheit or Celsius");
   Serial.println("  interval <min>    minutes between updates (1-180)");
   Serial.println("  home              re-home the drums                    stop   stop the drums");
+  Serial.println("  motors idle|hold  switch motors off between moves, or keep them holding");
   Serial.println("  key <api key>     set the OpenWeatherMap API key");
 }
 
@@ -905,6 +911,10 @@ void handleSerialLine(char* line) {
     intervalMin = constrain(atoi(w1), 1, 180);
     settingsDirty = true;
     logf("Update every %d min", (int)intervalMin);
+  } else if (!strcmp(w0, "motors") && n == 2) {
+    releaseIdle = tolower(w1[0]) != 'h';
+    settingsDirty = true;
+    logf("Motors: %s", releaseIdle ? "off between moves" : "always on (holding)");
   } else if (!strcmp(w0, "key") && n == 2) {
     copyText(apiKey, w1, sizeof(apiKey));
     keyFromWeb = true;
@@ -1024,8 +1034,10 @@ details summary{cursor:pointer;color:var(--acc);font-size:12px;text-transform:up
     <div class="row"><span>Update every</span><span><input type="number" id="intv" min="1" max="180" style="width:70px" onchange="cmd('a=interval&v='+this.value)"> min</span></div>
     <div class="row"><span>OpenWeatherMap key</span><span id="keyst"></span></div>
     <div class="row"><span></span><span><input type="password" id="key" placeholder="paste a new key" style="width:190px"> <button class="sm" onclick="saveKey()">Save</button></span></div>
+    <div class="row"><span>Motors between moves</span><span class="seg"><button id="rOff" onclick="cmd('a=release&v=1')">Off</button><button id="rOn" onclick="cmd('a=release&v=0')">Hold</button></span></div>
     <div class="row"><span>LED</span><span><select id="ledm" onchange="cmd('a=led&v='+this.value)"><option value="activity">on while busy</option><option value="on">always on</option><option value="off">off</option></select></span></div>
-    <p class="note">Button: press = next city, hold 2 s = re-home the drums. Settings are remembered after a restart.</p>
+    <p class="note">Motors <b>Off</b> saves power and keeps them cool; <b>Hold</b> keeps the drums locked in place but the motors run warm.<br>
+    Button: press = next city, hold 2 s = re-home the drums. Settings are remembered after a restart.</p>
   </section>
 
   <section class="card">
@@ -1122,6 +1134,7 @@ function render(){
   $('wsrc').textContent=S.cities[S.city];
   $('dcount').textContent=S.fetchOk+' / '+S.fetchFail;
   $('uF').className=S.units=='F'?'on':'';$('uC').className=S.units=='C'?'on':'';
+  $('rOff').className=S.releaseIdle?'on':'';$('rOn').className=S.releaseIdle?'':'on';
   if(document.activeElement!==$('intv'))$('intv').value=S.interval;
   $('keyst').innerHTML=S.keySet?`<span class="ok">set</span> <span style="color:var(--mute)">(…${S.keyHint}${S.keyFromWeb?', from this page':', from the sketch'})</span>`:'<span class="bad">missing</span>';
   if(document.activeElement!==$('ledm'))$('ledm').value=S.led.mode;
@@ -1135,7 +1148,7 @@ function render(){
     t+=`<tr><td>${d.role}<br><small style="color:var(--mute)">${d.name}</small></td><td>${label(i,n)}</td><td>${st}</td><td><span class="dot${d.hall?' on':''}"></span></td><td>${d.lastErr===null?'-':(d.lastErr>0?'+':'')+d.lastErr+' steps'}</td></tr>`;
   });
   $('dt').innerHTML=t;
-  $('mpow').textContent='motors '+(S.motorsOn?'on':'off (idle)');
+  $('mpow').textContent='motors '+(S.motorsOn?(S.releaseIdle?'on':'on (holding)'):'off (idle)');
   $('net').textContent=S.net.mode;$('ip').textContent=S.net.ip+'  ·  '+S.net.host+'.local';
   $('rssi').textContent=S.net.rssi?S.net.rssi+' dBm':'-';
   const up=S.uptime;$('up').textContent=Math.floor(up/86400)+'d '+Math.floor(up%86400/3600)+'h '+Math.floor(up%3600/60)+'m';
@@ -1221,6 +1234,12 @@ void handleCmd() {
     fetchNow = true;
     logf("API key %s", keyFromWeb ? "saved" : "reset to the one in the sketch");
     return reply(keyFromWeb ? "API key saved" : "Using the key from the sketch");
+  }
+  if (a == "release") {
+    releaseIdle = v != "0";
+    settingsDirty = true;
+    logf("Motors: %s", releaseIdle ? "off between moves" : "always on (holding)");
+    return reply(releaseIdle ? "Motors switch off between moves" : "Motors stay on and hold the drums");
   }
   if (a == "led") {
     for (int k = 0; k < 3; k++) {
@@ -1331,6 +1350,7 @@ void handleStatus() {
   }
   j += "],\"stepsPerFace\":"; j += STEPS_PER_FACE;
   j += ",\"motorsOn\":"; j += s.motorsOn ? "true" : "false";
+  j += ",\"releaseIdle\":"; j += releaseIdle ? "true" : "false";
   j += ",\"button\":{\"pressed\":"; j += buttonPressed ? "true" : "false";
   j += ",\"count\":"; j += buttonCount; j += "}";
   j += ",\"led\":{\"mode\":\""; j += LED_MODE_NAMES[ledMode];

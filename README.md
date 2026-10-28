@@ -16,10 +16,10 @@ Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 
 **Using it:**
 - **Cities:** San Francisco, New York City, London, West Palm Beach, Seattle, Chicago, Tokyo, Beijing. Pick one on the page, or press the button to step to the next city. Hold the button for 2 s to re-home the drums.
-- **Settings on the page:** units (°F / °C), update interval (1–180 min), API key and LED mode. They're saved in flash.
+- **Settings on the page:** units (°F / °C), update interval (1–180 min), API key, motors off or hold between moves, and LED mode. They're saved in flash.
 - **Web page:** the current weather, live drum pictures, weather details, the drum status (homed, magnet, drift), system status and an event log. *Manual control* is tucked away at the bottom of the Drums card.
 - **Serial Monitor (115200):** the same log; type `help` for commands.
-- **Motors:** they switch off half a second after every move.
+- **Motors:** a setting on the page chooses between **Off** (the default) and **Hold**. Off switches them off half a second after every move to save power and keep them cool. Hold keeps them powered, holding the drums in place. In Serial Monitor, use `motors idle` or `motors hold`.
 - **Drift:** all display moves go forward. Each time a drum passes its magnet, small drift is corrected and big drift triggers a re-home.
 
 **How conditions map to the weather drum** (OpenWeatherMap condition codes):

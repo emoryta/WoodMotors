@@ -3,7 +3,30 @@
 Three wooden drums (10 faces each) turned by NEMA 11 steppers to show the weather.
 Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 
-## Simple component test (start here)
+## Drum test (drums mounted)
+
+`DrumTest/DrumTest.ino` is the test program for the mounted drums: two number drums and the weather drum. It needs the **AccelStepper** library.
+
+**Wi-Fi:** put two networks at the top of the sketch. It tries network 1, then network 2. If neither connects, it starts its own network **WoodMotors-Test** (password `woodmotors`), reachable at http://192.168.4.1/.
+
+**Web page (http://woodmotors.local/):**
+- **Each drum:** a live picture of the drum, the face it assumes is in the window, and buttons to go to any face.
+- **Moving:** jog by 1 / 10 steps, a face or a turn; spin; stop.
+- **Homing:** finds the magnet and centres on it.
+- **Readings:** Hall sensor state and magnet-pass checks (how many steps off the expected position each pass of the magnet is, which catches skipped steps).
+- **Settings:** speed, acceleration, hold torque, button / LED / NeoPixel status.
+- **Setup table:** choose which motor and Hall sensor belong to each drum, reverse direction, and the window offset. Saved in flash.
+
+**Serial Monitor:** the same event log, plus commands. Type `help`.
+
+**Geometry:**
+- Position 0 is the magnet centred, with 0 / sun at the top.
+- The window is 90° further round, so at position 0 it shows between 2 and 3 (window offset 2.5 faces).
+- "+" is the direction that makes the window count up. Tick **Reverse** for any drum where +1 face counts down.
+
+**Weather drum order from the magnet:** sun, partly cloudy, partly cloudy (night), moon, snow, wind, fog, thunder, rain, cloudy.
+
+## Simple component test
 
 `SimpleTest/SimpleTest.ino` is a bare-bones web page for poking each part by hand:
 - **Motors:** start forward or reverse, stop, go to a position in steps, set zero. Works on each motor or all together.

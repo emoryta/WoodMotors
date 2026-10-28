@@ -3,6 +3,56 @@
 Three wooden drums (10 faces each) turned by NEMA 11 steppers to show the weather.
 Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 
+## Weather drums (final firmware)
+
+`WeatherDrums/WeatherDrums.ino` shows the current temperature (the two number drums: tens and ones) and conditions (the weather drum) for a chosen city, using the OpenWeatherMap current-weather API.
+
+**Libraries:** AccelStepper (Mike McCauley) and ArduinoJson 7.x (Benoit Blanchon), both from *Tools → Manage Libraries*.
+
+**Setup:**
+1. Get a free API key at https://openweathermap.org/api. New keys can take an hour or two to activate. Put the key in `OWM_API_KEY`, or paste it into the web page later.
+2. Put your two Wi-Fi networks in `WIFI_SSID` / `WIFI_PASSWORD`. If neither connects, the board starts its own network **WoodMotors** (password `woodmotors`). The drums still work, but the weather can't update.
+3. Upload and open **http://woodmotors.local/**.
+
+**Using it:**
+- **Cities:** San Francisco, New York City, London, West Palm Beach, Seattle, Chicago, Tokyo, Beijing. Pick one on the page, or press the button to step to the next city. Hold the button for 2 s to re-home the drums.
+- **Settings on the page:** units (°F / °C), update interval (1–180 min), API key and LED mode. They're saved in flash.
+- **Web page:** the current weather, live drum pictures, weather details, the drum status (homed, magnet, drift), system status and an event log. *Manual control* is tucked away at the bottom of the Drums card.
+- **Serial Monitor (115200):** the same log; type `help` for commands.
+- **Motors:** they switch off half a second after every move.
+- **Drift:** all display moves go forward. Each time a drum passes its magnet, small drift is corrected and big drift triggers a re-home.
+
+**How conditions map to the weather drum** (OpenWeatherMap condition codes):
+
+| OpenWeatherMap | Drum |
+|---|---|
+| 2xx thunderstorm | Thunder |
+| 3xx drizzle, 5xx rain | Rain |
+| 511 freezing rain, 6xx snow / sleet | Snow |
+| 701–762 mist, smoke, haze, dust, fog, sand, ash | Fog |
+| 771 squalls, 781 tornado | Wind |
+| clear or cloudy with wind ≥ 11 m/s (~25 mph) or gusts ≥ 17 m/s (~38 mph) | Wind |
+| 800 clear | Sun (day) / Moon (night) |
+| 801–802 few / scattered clouds | Partly cloudy / Partly cloudy (night) |
+| 803–804 broken / overcast clouds | Cloudy |
+
+The number drums can only show 00–99, so temperatures outside that range are clamped. The page says when that happens. If the digits read backwards, swap `TENS_DRUM` and `ONES_DRUM`.
+
+**NeoPixel:**
+
+| Colour | Meaning |
+|---|---|
+| Red blinking | Error (shown on the page) |
+| Orange | Button held |
+| Yellow | Homing |
+| Cyan | Moving |
+| White | Fetching weather |
+| Blue blinking | No Wi-Fi |
+| Purple | Own network, no internet |
+| Green | Showing the weather |
+
+The other sketches below are the test and calibration tools used to get here.
+
 ## Drum test (drums mounted)
 
 `DrumTest/DrumTest.ino` is the test program for the mounted drums: two number drums and the weather drum. It needs the **AccelStepper** library.

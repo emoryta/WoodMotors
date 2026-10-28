@@ -16,23 +16,24 @@ Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 - **Readings:** Hall sensor state and magnet-pass checks (how many steps off the expected position each pass of the magnet is, which catches skipped steps).
 - **Settings:** speed and acceleration, plus button / LED / NeoPixel status.
 - **Power:** motors switch off half a second after every move, so they stay cool and don't waste power. They switch back on for the next move.
-- **Setup table:** choose which motor and Hall sensor belong to each drum, reverse direction, and the window offset. Saved in flash.
+- **Hard-coded configuration:** each drum's motor, Hall sensor, direction and window offset are fixed in the `DRUMS` table at the top of the sketch. The page shows them alongside raw motor and sensor tools.
 
 **Serial Monitor:** the same event log, plus commands. Type `help`.
 
-**Hand-back for hard-coding:** the **Values to hard-code** box on the web page (or `export` in Serial Monitor) prints a ready-to-paste block. It covers:
-- the STEP / DIR / Hall pins for each drum
-- direction
-- the window offset at home
-- the steps from home to face 0
-- speed and acceleration
+**Re-calibrating:** Calibrate (web) or `calib` (Serial) changes a drum's window offset only until restart. The **Current values** box, or `export` in Serial Monitor, prints the `DRUMS` table including any change, ready to paste back into the sketch.
 
-A checklist says whether each drum has been direction-checked, homed and calibrated, and the block says READY when all three are yes for every drum.
+**Hard-coded values (measured):**
+
+| Drum | Motor (STEP / DIR) | Hall | Reverse | Window at home | Face 0 from home |
+|---|---|---|---|---|---|
+| Number 1 | Motor 3 (21 / 4) | GPIO15 | yes | 2.50 | −400 steps |
+| Number 2 | Motor 1 (12 / 27) | GPIO14 | yes | 2.50 | −400 steps |
+| Weather | Motor 2 (5 / 19) | GPIO32 | yes | 1.96 | −314 steps |
 
 **Geometry:**
 - Position 0 is the magnet centred, with 0 / sun at the top.
 - The window is 90° further round, so at position 0 it shows between 2 and 3 (window offset 2.5 faces).
-- "+" is the direction that makes the window count up. Tick **Reverse** for any drum where +1 face counts down.
+- "+" is the direction that makes the window count up.
 
 **Weather drum order from the magnet:** sun, partly cloudy, partly cloudy (night), moon, snow, wind, fog, thunder, rain, cloudy.
 

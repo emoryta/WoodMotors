@@ -12,8 +12,8 @@
       reports how far off the expected position it was (catches skipped steps)
     * live Hall sensor, button and LED readings
     * onboard NeoPixel shows status
-    * settings page to choose which motor and Hall sensor belong to each drum,
-      which way each motor turns, and the window offset - saved in flash
+    * the motor / Hall sensor / direction / window offset of each drum are
+      HARD-CODED in the DRUMS table below (measured with this sketch)
 
   Needs the "AccelStepper" library by Mike McCauley (Tools > Manage Libraries).
 
@@ -29,8 +29,7 @@
   Position 0 = magnet centred under its sensor = 0 / sun at the TOP.
   The window is 90 degrees further on, so at position 0 it shows "between 2 and 3"
   (window offset 2.5 faces). "+" moves are defined as the direction that makes the
-  window count UP (0 -> 1 -> 2 ..., sun -> partly cloudy -> ...). Use the
-  Reverse setting until that is true for each drum.
+  window count UP (0 -> 1 -> 2 ..., sun -> partly cloudy -> ...).
 
   NeoPixel status (highest priority first)
   ----------------------------------------
@@ -47,17 +46,17 @@
   Power: the motors are switched OFF (EN pin HIGH) half a second after every move
   finishes, so they stay cool. They switch back on automatically for the next move.
 
-  Hard-coding later: the "Values to hard-code" box on the web page (or type
-  "export" in Serial Monitor) prints a ready-to-paste block with which motor and
-  sensor belong to each drum, directions and exact home/window positions, plus
-  a checklist of what has been confirmed. Hand that block back to Claude.
   LED (auto mode): lights while any Hall sensor sees a magnet or the button is held.
+
+  Re-calibrating: "Calibrate" on the web page (or "calib" in Serial Monitor) only
+  changes the window offset until the next restart. The "Current values" box (or
+  "export" in Serial Monitor) prints the DRUMS table with any such change, ready
+  to paste back into this file.
 */
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
-#include <Preferences.h>
 #include <AccelStepper.h>
 #include <stdarg.h>
 
@@ -85,10 +84,34 @@ const int HALL_PINS[3] = {15, 32, 14};   // LOW = magnet
 const long  STEPS_PER_REV  = 1600;            // 200 full steps x 1/8 microstepping
 const int   FACES          = 10;
 const long  STEPS_PER_FACE = STEPS_PER_REV / FACES;
-const float DEFAULT_OFFSET = 2.5f;            // window face when the magnet is centred
 
-const float DEFAULT_SPEED    = 600;           // steps/s
-const float DEFAULT_ACCEL    = 1200;          // steps/s^2
+// ============================================================================
+// HARD-CODED DRUM CONFIGURATION (measured with DrumTest)
+// ============================================================================
+// Home = centre of the magnet, found from both magnet edges while turning "+".
+// "+" = the direction that makes the window count up. EN pin 33 is shared (LOW = on).
+// Face f is centred in the window at:  home + face0Steps + f * STEPS_PER_FACE.
+struct DrumConfig {
+  const char* name;
+  uint8_t stepPin, dirPin, hallPin;
+  bool    reverse;       // flip DIR so "+" counts the window up
+  float   windowAtHome;  // face in the window when the magnet is centred
+  long    face0Steps;    // steps from home to face 0 centred in the window
+};
+
+const DrumConfig DRUMS[3] = {
+  {"Number 1", 21,  4, 15, true , 2.50f,  -400},   // motor 3, Hall 1
+  {"Number 2", 12, 27, 14, true , 2.50f,  -400},   // motor 1, Hall 3
+  {"Weather",   5, 19, 32, true , 1.96f,  -314},   // motor 2, Hall 2
+};
+const char* WEATHER_FACES[10] = {"Sun", "Partly cloudy", "Partly cloudy (night)", "Moon", "Snow",
+                                 "Wind", "Fog", "Thunder", "Rain", "Cloudy"};   // drum 3, face 0..9
+const float SPEED = 600;    // steps/s that worked in testing
+const float ACCEL = 1200;   // steps/s^2
+
+// ============================================================================
+// Motion limits
+// ============================================================================
 const float MIN_SPEED        = 50;
 const float MAX_SPEED        = 3000;
 const float HOME_SPEED       = 300;           // homing is never faster than this
@@ -101,9 +124,6 @@ const uint32_t LONG_PRESS_MS    = 1500;
 const int      PIXEL_LEVEL      = 40;         // NeoPixel brightness 0..255
 
 const int   WEATHER_DRUM = 2;
-const char* DRUM_NAMES[3] = {"Number 1", "Number 2", "Weather"};
-const char* WEATHER_NAMES[10] = {"Sun", "Partly cloudy", "Partly cloudy (night)", "Moon", "Snow",
-                                 "Wind", "Fog", "Thunder", "Rain", "Cloudy"};
 
 // ============================================================================
 // Types and state
@@ -112,9 +132,7 @@ struct DrumCfg {
   uint8_t motor;    // 0..2 -> STEP_PINS / DIR_PINS
   uint8_t hall;     // 0..2 -> HALL_PINS
   bool    reverse;  // flip direction so "+" counts the window up
-  float   offset;   // window face at position 0
-  bool    calibrated;   // offset set with Calibrate (not just the 2.5 default)
-  bool    dirOk;        // you ticked "direction checked" for this drum
+  float   offset;   // window face at position 0 (starts as DRUMS[].windowAtHome)
 };
 
 enum Task : uint8_t { T_IDLE, T_MOVE, T_SPIN, T_HOME_SEEK, T_HOME_RETURN };
@@ -154,13 +172,12 @@ struct Snapshot {
 };
 
 enum CmdType : uint8_t { C_FACE, C_JOG, C_SPIN, C_STOP, C_STOP_ALL, C_HOME, C_ZERO, C_CALIB,
-                         C_MOTOR_JOG, C_SPEED, C_ACCEL, C_CONFIG };
+                         C_MOTOR_JOG, C_SPEED, C_ACCEL };
 struct Cmd {
   CmdType type;
   int8_t  drum;     // 0..2, -1 = all (motor number for C_MOTOR_JOG)
   int32_t i;        // face / steps / direction
   float   f;        // speed / accel
-  DrumCfg cfg[3];   // C_CONFIG
 };
 
 AccelStepper motors[3] = {
@@ -173,13 +190,10 @@ Snapshot snap;
 portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 QueueHandle_t cmdQueue;
 WebServer server(80);
-Preferences prefs;
 
-volatile float speed = DEFAULT_SPEED;
-volatile float accel = DEFAULT_ACCEL;
+volatile float speed = SPEED;
+volatile float accel = ACCEL;
 volatile bool  forwardOnly = false;
-volatile bool  cfgDirty = false;        // loop changed the drum config -> web task saves it
-bool  settingsDirty = false;            // web side changed a setting -> save it
 bool  driversOn = false;
 bool  apMode = false;
 const char* staSsid = nullptr;          // the Wi-Fi network we joined
@@ -254,7 +268,7 @@ float windowFace(const DrumCfg& c, long pos) {
 int nearestFace(float w) { return ((int)lroundf(w)) % FACES; }
 
 void faceName(int drum, int face, char* out, size_t n) {
-  if (drum == WEATHER_DRUM) snprintf(out, n, "%s", WEATHER_NAMES[face]);
+  if (drum == WEATHER_DRUM) snprintf(out, n, "%s", WEATHER_FACES[face]);
   else snprintf(out, n, "%d", face);
 }
 
@@ -308,7 +322,7 @@ void startHome(int d) {
   dr.enterValid = false;   // need a complete magnet pass during this move
   long cur = mot(d).currentPosition();
   startMove(d, cur + lroundf(HOME_SEARCH_REVS * STEPS_PER_REV), min((float)speed, HOME_SPEED), T_HOME_SEEK);
-  logf("%s: homing - turning forward to find the magnet (Hall %d)", DRUM_NAMES[d], dr.cfg.hall + 1);
+  logf("%s: homing - turning forward to find the magnet (Hall %d)", DRUMS[d].name, dr.cfg.hall + 1);
 }
 
 void resetHallTracking(int d) {
@@ -316,30 +330,6 @@ void resetHallTracking(int d) {
   dr.hallRaw = dr.hallOn = digitalRead(HALL_PINS[dr.cfg.hall]) == LOW;
   dr.enterValid = false;
   dr.havePass = false;
-}
-
-void applyConfig(const DrumCfg* c) {
-  for (int m = 0; m < 3; m++) motors[m].setCurrentPosition(motors[m].currentPosition());   // stop now
-  for (int d = 0; d < 3; d++) {
-    Drum& dr = drums[d];
-    bool moved = c[d].motor != dr.cfg.motor || c[d].hall != dr.cfg.hall || c[d].reverse != dr.cfg.reverse;
-    bool offsetChanged = fabsf(c[d].offset - dr.cfg.offset) > 0.001f;
-    portENTER_CRITICAL(&lock);
-    bool calibrated = dr.cfg.calibrated && !moved && !offsetChanged;
-    dr.cfg = c[d];
-    dr.cfg.calibrated = calibrated;
-    portEXIT_CRITICAL(&lock);
-    dr.task = T_IDLE;
-    dr.targetFace = -1;
-    if (moved) {
-      dr.homed = false;
-      resetHallTracking(d);
-    }
-    motors[dr.cfg.motor].setPinsInverted(dr.cfg.reverse);
-    logf("%s: motor %d, Hall %d, %s, window offset %.2f%s", DRUM_NAMES[d], dr.cfg.motor + 1, dr.cfg.hall + 1,
-         dr.cfg.reverse ? "reversed" : "normal", dr.cfg.offset, moved ? " - needs homing" : "");
-  }
-  cfgDirty = true;
 }
 
 void processCommands() {
@@ -360,9 +350,6 @@ void processCommands() {
         accel = c.f;
         for (int m = 0; m < 3; m++) motors[m].setAcceleration(accel);
         logf("Acceleration %.0f steps/s^2", (float)accel);
-        continue;
-      case C_CONFIG:
-        applyConfig(c.cfg);
         continue;
       case C_MOTOR_JOG: {
         int m = c.drum;
@@ -386,39 +373,39 @@ void processCommands() {
           long t = faceTarget(d, c.i);
           faceName(d, c.i, name, sizeof(name));
           if (t == cur) {
-            logf("%s: already showing %s", DRUM_NAMES[d], name);
+            logf("%s: already showing %s", DRUMS[d].name, name);
           } else {
             startMove(d, t, speed, T_MOVE);
             dr.targetFace = c.i;
-            logf("%s: go to %s (%+ld steps)%s", DRUM_NAMES[d], name, t - cur, dr.homed ? "" : "  [not homed]");
+            logf("%s: go to %s (%+ld steps)%s", DRUMS[d].name, name, t - cur, dr.homed ? "" : "  [not homed]");
           }
           break;
         }
         case C_JOG:
           startMove(d, cur + c.i, speed, T_MOVE);
           dr.targetFace = -1;
-          logf("%s: jog %+ld steps", DRUM_NAMES[d], (long)c.i);
+          logf("%s: jog %+ld steps", DRUMS[d].name, (long)c.i);
           break;
         case C_SPIN:
           startMove(d, cur + (c.i > 0 ? 100000000L : -100000000L), speed, T_SPIN);
           dr.targetFace = -1;
-          logf("%s: spin %s", DRUM_NAMES[d], c.i > 0 ? "forward" : "backward");
+          logf("%s: spin %s", DRUMS[d].name, c.i > 0 ? "forward" : "backward");
           break;
         case C_STOP:
           stopDrum(d);
-          logf("%s: stop", DRUM_NAMES[d]);
+          logf("%s: stop", DRUMS[d].name);
           break;
         case C_HOME:
           startHome(d);
           break;
         case C_ZERO:
           if (mot(d).isRunning()) {
-            logf("%s: can't set zero while moving", DRUM_NAMES[d]);
+            logf("%s: can't set zero while moving", DRUMS[d].name);
           } else {
             mot(d).setCurrentPosition(0);
             dr.homed = true;
             dr.havePass = false;
-            logf("%s: position set to 0 by hand (0 / sun at the top)", DRUM_NAMES[d]);
+            logf("%s: position set to 0 by hand (0 / sun at the top)", DRUMS[d].name);
           }
           break;
         case C_CALIB: {
@@ -426,11 +413,10 @@ void processCommands() {
           if (off < 0) off += FACES;
           portENTER_CRITICAL(&lock);
           dr.cfg.offset = off;
-          dr.cfg.calibrated = true;
           portEXIT_CRITICAL(&lock);
-          cfgDirty = true;
           faceName(d, c.i, name, sizeof(name));
-          logf("%s: calibrated - window shows %s here, offset now %.2f faces", DRUM_NAMES[d], name, off);
+          logf("%s: calibrated - window shows %s here, offset now %.2f faces (hard-coded %.2f; until restart)",
+               DRUMS[d].name, name, off, DRUMS[d].windowAtHome);
           break;
         }
         default:
@@ -471,12 +457,12 @@ void updateHall(int d, uint32_t nowUs) {
     startMove(d, 0, min((float)speed, HOME_SPEED), T_HOME_RETURN);
     dr.homed = true;
     dr.havePass = false;
-    logf("%s: magnet found (%ld steps wide) - centring on it", DRUM_NAMES[d], width);
+    logf("%s: magnet found (%ld steps wide) - centring on it", DRUMS[d].name, width);
   } else if (dr.homed) {
     long err = wrapSteps(centre + STEPS_PER_REV / 2, STEPS_PER_REV) - STEPS_PER_REV / 2;
     dr.lastErr = err;
     dr.havePass = true;
-    logf("%s: magnet pass %+ld steps from expected (width %ld)%s", DRUM_NAMES[d], err, width,
+    logf("%s: magnet pass %+ld steps from expected (width %ld)%s", DRUMS[d].name, err, width,
          labs(err) > PASS_WARN_STEPS ? "  <-- check for skipped steps" : "");
   }
 }
@@ -495,13 +481,13 @@ void updateTasks() {
     switch (done) {
       case T_HOME_SEEK:
         setError("%s: no magnet within %.1f turns - check Hall %d (GPIO%d), the magnet and that motor %d turns",
-                 DRUM_NAMES[d], HOME_SEARCH_REVS, dr.cfg.hall + 1, HALL_PINS[dr.cfg.hall], dr.cfg.motor + 1);
+                 DRUMS[d].name, HOME_SEARCH_REVS, dr.cfg.hall + 1, HALL_PINS[dr.cfg.hall], dr.cfg.motor + 1);
         break;
       case T_HOME_RETURN:
-        logf("%s: HOMED - magnet centred (0 / sun at the top), window shows %s", DRUM_NAMES[d], desc);
+        logf("%s: HOMED - magnet centred (0 / sun at the top), window shows %s", DRUMS[d].name, desc);
         break;
       default:
-        logf("%s: stopped at %ld steps, window shows %s%s", DRUM_NAMES[d], pos, desc, dr.homed ? "" : " (not homed)");
+        logf("%s: stopped at %ld steps, window shows %s%s", DRUMS[d].name, pos, desc, dr.homed ? "" : " (not homed)");
         break;
     }
   }
@@ -561,68 +547,24 @@ Snapshot getSnapshot() {
 }
 
 // ============================================================================
-// Settings (flash)
+// Hard-coded configuration -> runtime
 // ============================================================================
-bool validMapping(const DrumCfg* c) {
-  for (int a = 0; a < 3; a++) {
-    if (c[a].motor > 2 || c[a].hall > 2) return false;
-    for (int b = a + 1; b < 3; b++)
-      if (c[a].motor == c[b].motor || c[a].hall == c[b].hall) return false;
-  }
-  return true;
+int pinIndex(const int* pins, int pin) {
+  for (int i = 0; i < 3; i++) if (pins[i] == pin) return i;
+  return -1;
 }
 
-void loadSettings() {
-  prefs.begin("drumtest", false);
-  DrumCfg c[3];
-  char k[4];
+void loadConfig() {
   for (int d = 0; d < 3; d++) {
-    snprintf(k, sizeof(k), "m%d", d); c[d].motor   = prefs.getUChar(k, d);
-    snprintf(k, sizeof(k), "h%d", d); c[d].hall    = prefs.getUChar(k, d);
-    snprintf(k, sizeof(k), "r%d", d); c[d].reverse = prefs.getBool(k, false);
-    snprintf(k, sizeof(k), "o%d", d); c[d].offset  = prefs.getFloat(k, DEFAULT_OFFSET);
-    snprintf(k, sizeof(k), "c%d", d); c[d].calibrated = prefs.getBool(k, false);
-    snprintf(k, sizeof(k), "v%d", d); c[d].dirOk   = prefs.getBool(k, false);
+    const DrumConfig& h = DRUMS[d];
+    int m = pinIndex(STEP_PINS, h.stepPin), k = pinIndex(HALL_PINS, h.hallPin);
+    if (m < 0 || k < 0 || DIR_PINS[m] != h.dirPin) {
+      setError("DRUMS[%d] (%s) has pins that don't match STEP_PINS / DIR_PINS / HALL_PINS", d, h.name);
+      m = d;
+      k = d;
+    }
+    drums[d].cfg = {(uint8_t)m, (uint8_t)k, h.reverse, h.windowAtHome};
   }
-  if (!validMapping(c)) {
-    for (int d = 0; d < 3; d++) c[d] = {(uint8_t)d, (uint8_t)d, false, DEFAULT_OFFSET, false, false};
-  }
-  for (int d = 0; d < 3; d++) drums[d].cfg = c[d];
-  speed       = constrain(prefs.getFloat("speed", DEFAULT_SPEED), MIN_SPEED, MAX_SPEED);
-  accel       = constrain(prefs.getFloat("accel", DEFAULT_ACCEL), 100.0f, 20000.0f);
-  forwardOnly = prefs.getBool("fwd", false);
-  ledMode     = (LedMode)min<uint8_t>(prefs.getUChar("led", LED_AUTO), LED_BLINK);
-}
-
-void saveSettings() {
-  DrumCfg c[3];
-  portENTER_CRITICAL(&lock);
-  for (int d = 0; d < 3; d++) c[d] = drums[d].cfg;
-  portEXIT_CRITICAL(&lock);
-  char k[4];
-  for (int d = 0; d < 3; d++) {
-    snprintf(k, sizeof(k), "m%d", d); prefs.putUChar(k, c[d].motor);
-    snprintf(k, sizeof(k), "h%d", d); prefs.putUChar(k, c[d].hall);
-    snprintf(k, sizeof(k), "r%d", d); prefs.putBool(k, c[d].reverse);
-    snprintf(k, sizeof(k), "o%d", d); prefs.putFloat(k, c[d].offset);
-    snprintf(k, sizeof(k), "c%d", d); prefs.putBool(k, c[d].calibrated);
-    snprintf(k, sizeof(k), "v%d", d); prefs.putBool(k, c[d].dirOk);
-  }
-  prefs.putFloat("speed", speed);
-  prefs.putFloat("accel", accel);
-  prefs.putBool("fwd", forwardOnly);
-  prefs.putUChar("led", ledMode);
-  logf("Settings saved");
-}
-
-// Writing flash briefly pauses both cores, so only save while nothing is moving.
-void saveIfDirty() {
-  if (!cfgDirty && !settingsDirty) return;
-  Snapshot s = getSnapshot();
-  for (int m = 0; m < 3; m++) if (s.motorRun[m]) return;
-  cfgDirty = false;
-  settingsDirty = false;
-  saveSettings();
 }
 
 // ============================================================================
@@ -630,15 +572,15 @@ void saveIfDirty() {
 // ============================================================================
 String buildExport() {
   Snapshot s = getSnapshot();
-  bool ready = true;
-  for (int d = 0; d < 3; d++) ready = ready && s.d[d].homed && s.d[d].cfg.dirOk && s.d[d].cfg.calibrated;
+  bool changed = false;
+  for (int d = 0; d < 3; d++) changed = changed || fabsf(s.d[d].cfg.offset - DRUMS[d].windowAtHome) >= 0.005f;
 
   String o;
   o.reserve(2600);
   char line[220];
   o += "// ===== WoodMotors drum settings (from DrumTest) =====\n";
-  o += ready ? "// STATUS: READY - every check below is yes.\n"
-             : "// STATUS: NOT READY - some checks below are still \"no\".\n";
+  o += changed ? "// STATUS: CHANGED by Calibrate this session - paste this back to update the hard-coded values.\n"
+               : "// STATUS: same as the hard-coded values in the sketch.\n";
   snprintf(line, sizeof(line),
            "// Geometry: %ld steps/turn (200 full steps x 1/8), %d faces, %ld steps/face.\n", STEPS_PER_REV, FACES,
            STEPS_PER_FACE);
@@ -646,40 +588,30 @@ String buildExport() {
   o += "// Home = centre of the magnet, found from both magnet edges while turning \"+\".\n";
   o += "// \"+\" = the direction that makes the window count up. EN pin 33 is shared (LOW = on).\n";
   o += "// Face f is centred in the window at:  home + face0Steps + f * steps/face.\n";
-  o += "//\n// Checks:\n";
+  o += "//\n// This session:\n";
   for (int d = 0; d < 3; d++) {
     const DrumSnap& x = s.d[d];
     char pass[24];
     if (x.havePass) snprintf(pass, sizeof(pass), "%+ld steps", x.lastErr);
     else snprintf(pass, sizeof(pass), "none yet");
-    snprintf(line, sizeof(line),
-             "//   %-8s direction checked: %-3s | homed: %-3s | window calibrated: %-3s | magnet %ld steps wide | last pass %s\n",
-             DRUM_NAMES[d], x.cfg.dirOk ? "yes" : "no", x.homed ? "yes" : "no", x.cfg.calibrated ? "yes" : "no",
-             x.lastWidth, pass);
+    snprintf(line, sizeof(line), "//   %-8s homed: %-3s | magnet %ld steps wide | last pass %s%s\n", DRUMS[d].name,
+             x.homed ? "yes" : "no", x.lastWidth, pass,
+             fabsf(x.cfg.offset - DRUMS[d].windowAtHome) >= 0.005f ? " | window offset CHANGED" : "");
     o += line;
   }
-  o += "\nstruct DrumConfig {\n"
-       "  const char* name;\n"
-       "  uint8_t stepPin, dirPin, hallPin;\n"
-       "  bool    reverse;       // flip DIR so \"+\" counts the window up\n"
-       "  float   windowAtHome;  // face in the window when the magnet is centred\n"
-       "  long    face0Steps;    // steps from home to face 0 centred in the window\n"
-       "};\n\n"
-       "const DrumConfig DRUMS[3] = {\n";
+  o += "\nconst DrumConfig DRUMS[3] = {\n";
   for (int d = 0; d < 3; d++) {
     const DrumCfg& c = s.d[d].cfg;
     long face0 = wrapSteps(-lroundf(c.offset * STEPS_PER_FACE) + STEPS_PER_REV / 2, STEPS_PER_REV) - STEPS_PER_REV / 2;
     char nm[16];
-    snprintf(nm, sizeof(nm), "\"%s\",", DRUM_NAMES[d]);
+    snprintf(nm, sizeof(nm), "\"%s\",", DRUMS[d].name);
     snprintf(line, sizeof(line), "  {%-11s %2d, %2d, %2d, %-5s, %.2ff, %5ld},   // motor %d, Hall %d\n", nm,
              STEP_PINS[c.motor], DIR_PINS[c.motor], HALL_PINS[c.hall], c.reverse ? "true" : "false", c.offset, face0,
              c.motor + 1, c.hall + 1);
     o += line;
   }
   o += "};\n";
-  o += "const char* WEATHER_FACES[10] = {\"Sun\", \"Partly cloudy\", \"Partly cloudy (night)\", \"Moon\", \"Snow\",\n"
-       "                                 \"Wind\", \"Fog\", \"Thunder\", \"Rain\", \"Cloudy\"};   // drum 3, face 0..9\n";
-  snprintf(line, sizeof(line), "const float SPEED = %.0f;   // steps/s that worked in testing\nconst float ACCEL = %.0f;   // steps/s^2\n",
+  snprintf(line, sizeof(line), "const float SPEED = %.0f;    // steps/s\nconst float ACCEL = %.0f;   // steps/s^2\n",
            (float)speed, (float)accel);
   o += line;
   o += "// ===== end =====\n";
@@ -799,7 +731,7 @@ void printStatus() {
     const DrumSnap& o = s.d[d];
     char desc[48];
     describeWindow(d, windowFace(o.cfg, o.pos), desc, sizeof(desc));
-    Serial.printf("%-8s | window: %-26s | %s | pos %6ld (%+.2f turns)\n", DRUM_NAMES[d], desc,
+    Serial.printf("%-8s | window: %-26s | %s | pos %6ld (%+.2f turns)\n", DRUMS[d].name, desc,
                   o.homed ? "homed    " : "NOT homed", o.pos, (float)o.pos / STEPS_PER_REV);
     Serial.printf("         | motor %d%s, Hall %d (GPIO%d) %-9s | offset %.2f | %s",
                   o.cfg.motor + 1, o.cfg.reverse ? " (rev)" : "", o.cfg.hall + 1, HALL_PINS[o.cfg.hall],
@@ -826,7 +758,7 @@ void printWatchLine() {
   for (int d = 0; d < 3; d++) {
     char desc[48];
     describeWindow(d, windowFace(s.d[d].cfg, s.d[d].pos), desc, sizeof(desc));
-    Serial.printf("%s: %s%s%s | ", DRUM_NAMES[d], desc, s.d[d].homed ? "" : "?", s.d[d].hall ? " [M]" : "");
+    Serial.printf("%s: %s%s%s | ", DRUMS[d].name, desc, s.d[d].homed ? "" : "?", s.d[d].hall ? " [M]" : "");
   }
   Serial.printf("halls %d%d%d | btn %d\n", s.rawHall[0], s.rawHall[1], s.rawHall[2], buttonPressed);
 }
@@ -838,10 +770,9 @@ void printHelp() {
     "  home <drum>            find magnet          stop     stop everything\n"
     "  face <drum> <0-9>      show a face          jog <drum> <steps>   (160 = 1 face, 1600 = 1 turn)\n"
     "  spin <drum> <+|->      turn until stopped   zero <drum>          0 / sun is at the top now\n"
-    "  calib <drum> <0-9>     the window shows this face exactly now (sets the offset)\n"
-    "  motor <1-3> <steps>    jog a raw motor (to find out which drum it turns)\n"
-    "  map <drum> <motor 1-3> <hall 1-3> <reverse 0|1>   assign motor/sensor (swaps with the other drum)\n"
-    "  export                 print the values to hard-code (copy them back to Claude)\n"
+    "  calib <drum> <0-9>     the window shows this face exactly now (offset, until restart)\n"
+    "  motor <1-3> <steps>    jog a raw motor\n"
+    "  export                 print the DRUMS table with any calibration changes\n"
     "  speed <steps/s>   accel <steps/s2>   led auto|on|off|blink   clear (error)   help");
 }
 
@@ -873,31 +804,11 @@ void handleSerialLine(char* line) {
   else if (!strcmp(w0, "motor") && n >= 3 && d >= 0 && atol(w2) != 0) pushCmd(C_MOTOR_JOG, d, atol(w2));
   else if (!strcmp(w0, "speed") && n >= 2) {
     pushCmd(C_SPEED, -1, 0, constrain(atof(w1), MIN_SPEED, MAX_SPEED));
-    settingsDirty = true;
   } else if (!strcmp(w0, "accel") && n >= 2) {
     pushCmd(C_ACCEL, -1, 0, constrain(atof(w1), 100.0f, 20000.0f));
-    settingsDirty = true;
   } else if (!strcmp(w0, "led") && n >= 2) {
-    for (int k = 0; k < 4; k++) if (!strcmp(w1, LED_MODE_NAMES[k])) { ledMode = (LedMode)k; settingsDirty = true; }
+    for (int k = 0; k < 4; k++) if (!strcmp(w1, LED_MODE_NAMES[k])) ledMode = (LedMode)k;
     Serial.printf("LED mode %s\n", LED_MODE_NAMES[ledMode]);
-  } else if (!strcmp(w0, "map") && d >= 0 && n >= 5) {
-    int m = atoi(w2) - 1, h = atoi(w3) - 1;
-    if (m < 0 || m > 2 || h < 0 || h > 2) { Serial.println("motor and hall must be 1-3"); return; }
-    Cmd c = {};
-    c.type = C_CONFIG;
-    portENTER_CRITICAL(&lock);
-    for (int k = 0; k < 3; k++) c.cfg[k] = drums[k].cfg;
-    portEXIT_CRITICAL(&lock);
-    for (int k = 0; k < 3; k++) {   // swap with whichever drum had this motor / sensor
-      if (k != d && c.cfg[k].motor == m) c.cfg[k].motor = c.cfg[d].motor;
-      if (k != d && c.cfg[k].hall == h) c.cfg[k].hall = c.cfg[d].hall;
-    }
-    c.cfg[d].motor = m;
-    c.cfg[d].hall = h;
-    bool rev = atoi(w4) != 0;
-    if (rev != c.cfg[d].reverse) c.cfg[d].dirOk = false;
-    c.cfg[d].reverse = rev;
-    xQueueSend(cmdQueue, &c, 0);
   } else {
     Serial.printf("Unknown command \"%s\" - type help\n", line);
   }
@@ -1019,32 +930,22 @@ ol{margin:6px 0 0;padding-left:20px;color:var(--mute);font-size:13px}
   </section>
 
   <section class="card wide">
-    <h2>Setup: which motor &amp; sensor belongs to each drum <small>saved in flash</small></h2>
-    <table id="cfgt"></table>
-    <div class="btns"><button class="pri" onclick="saveCfg()">Apply &amp; save</button><button onclick="cfgLoaded=false">Reload from board</button></div>
+    <h2>Hard-coded configuration <small>from the DRUMS table in the sketch</small></h2>
+    <table id="hc"></table>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:12px">
-      <div><b>Find the motors</b> &ndash; wiggle each one and see which drum turns
+      <div><b>Raw motors</b> &ndash; wiggle one to check which drum turns
         <table id="idm"></table></div>
-      <div><b>Find the sensors</b> &ndash; turn a drum to its magnet (or hold a magnet) and see which lights
+      <div><b>Raw Hall sensors</b>
         <table id="idh"></table></div>
     </div>
-    <ol>
-      <li>Wiggle Motor 1, 2, 3 and pick the right motor for each drum.</li>
-      <li>Use the sensor list to pick the right Hall sensor for each drum.</li>
-      <li>Apply, then press <b>+1 face</b> on each drum: the window must count <b>up</b> (3 &rarr; 4, sun &rarr; partly cloudy). If it counts down, tick Reverse and apply again.</li>
-      <li>Home each drum. 0 / sun should end up centred at the top and the window should show between 2 and 3.</li>
-      <li>If the window is a little off, jog until a face is exactly centred and use <b>Calibrate</b> on that drum.</li>
-      <li>When +1 face counts up correctly, tick <b>Direction checked</b> and apply.</li>
-    </ol>
   </section>
 
   <section class="card wide">
-    <h2>Values to hard-code <small>copy this block back to Claude</small></h2>
+    <h2>Current values <small>paste back to Claude if you re-calibrate</small></h2>
     <div id="ready" style="font-weight:600;margin-bottom:6px"></div>
-    <table id="chk"></table>
-    <div class="btns" style="margin:8px 0"><button class="pri" onclick="copyExport()">Copy block</button>
+    <div class="btns" style="margin:0 0 8px"><button class="pri" onclick="copyExport()">Copy block</button>
       <span style="color:var(--mute);font-size:12px">&nbsp;Also available by typing <b>export</b> in Serial Monitor.</span></div>
-    <textarea id="exp" readonly spellcheck="false" style="width:100%;height:330px;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;background:#120f0c;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:8px"></textarea>
+    <textarea id="exp" readonly spellcheck="false" style="width:100%;height:280px;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;background:#120f0c;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:8px"></textarea>
   </section>
 
   <section class="card">
@@ -1067,7 +968,7 @@ ol{margin:6px 0 0;padding-left:20px;color:var(--mute);font-size:13px}
 const WX=['☀️','⛅','\u{1F319}☁️','\u{1F319}','❄️','\u{1F4A8}','\u{1F32B}️','⛈️','\u{1F327}️','☁️'];
 const WXN=['Sun','Partly cloudy','Partly cloudy (night)','Moon','Snow','Wind','Fog','Thunder','Rain','Cloudy'];
 const HALLGPIO=[15,32,14],STEPP=[12,5,21],DIRP=[27,19,4];
-let S=null,built=false,cfgLoaded=false,first=true,logSeq=-1,tt,busy=false;
+let S=null,built=false,first=true,logSeq=-1,tt,busy=false;
 const $=id=>document.getElementById(id);
 const R=()=>S?S.stepsPerRev:1600,F=()=>S?S.stepsPerFace:160;
 const isWx=i=>S&&S.drums[i].weather;
@@ -1119,13 +1020,6 @@ function build(){
     </section>`;
   });
   $('drums').innerHTML=h;
-  let t='<tr><th>Drum</th><th>Motor</th><th>Hall sensor</th><th>Reverse</th><th>Window face at home</th><th>Direction checked</th></tr>';
-  S.drums.forEach((d,i)=>{t+=`<tr><td><b>${d.name}</b></td>
-    <td><select id="cm${i}">${opts(3,k=>'Motor '+(k+1)+' (STEP '+STEPP[k]+')',0)}</select></td>
-    <td><select id="ch${i}">${opts(3,k=>'Hall '+(k+1)+' (GPIO'+HALLGPIO[k]+')',0)}</select></td>
-    <td><input type="checkbox" id="cr${i}"></td><td><input type="number" id="co${i}" step="0.05" min="0" max="9.99"></td>
-    <td><input type="checkbox" id="cv${i}"> <small style="color:var(--mute)">+1 face counts up</small></td></tr>`});
-  $('cfgt').innerHTML=t;
   let m='';for(let k=0;k<3;k++)m+=`<tr><td>Motor ${k+1} <small style="color:var(--mute)">STEP ${STEPP[k]} / DIR ${DIRP[k]}</small></td><td id="mp${k}"></td>
     <td><button onclick="cmd('a=motor&m=${k}&steps=-'+F())">&minus;1 face</button><button onclick="cmd('a=motor&m=${k}&steps='+F())">+1 face</button></td></tr>`;
   $('idm').innerHTML=m;
@@ -1134,10 +1028,6 @@ function build(){
   built=true;
 }
 function jog(i,s){cmd('a=jog&d='+i+'&steps='+Math.round(s))}
-function saveCfg(){
-  let p=[];for(let i=0;i<3;i++)p.push([$('cm'+i).value,$('ch'+i).value,$('cr'+i).checked?1:0,$('co'+i).value||2.5,$('cv'+i).checked?1:0].join(','));
-  cmd('a=config&cfg='+encodeURIComponent(p.join(';'))).then(()=>cfgLoaded=false);
-}
 function dot(id,on,cls){$(id).className='dot'+(on?' '+(cls||'on'):'')}
 function describe(i,w){
   const wm=((w%10)+10)%10,n=Math.round(wm)%10,off=wm-Math.round(wm);
@@ -1171,15 +1061,15 @@ function render(){
     if(d.lastErr===null){pe.textContent=d.homed?'no pass yet (do +1 turn)':'-';pe.className=''}
     else{pe.textContent=(d.lastErr>0?'+':'')+d.lastErr+' steps (magnet '+d.lastWidth+' steps wide)';pe.className=Math.abs(d.lastErr)>8?'bad':'ok'}
     $('off'+i).textContent=d.offset.toFixed(2)+' faces';
-    if(!cfgLoaded){$('cm'+i).value=d.motor;$('ch'+i).value=d.hall;$('cr'+i).checked=d.reverse;$('co'+i).value=d.offset.toFixed(2);$('cv'+i).checked=d.dirOk}
   });
-  cfgLoaded=true;
-  const yn=v=>v?'<span class="ok">yes</span>':'<span class="bad">no</span>';
-  let c='<tr><th>Drum</th><th>Motor &amp; sensor set</th><th>Direction checked</th><th>Homed (magnet found)</th><th>Window calibrated</th></tr>',all=true;
-  S.drums.forEach(d=>{all=all&&d.dirOk&&d.homed&&d.calibrated;
-    c+=`<tr><td><b>${d.name}</b></td><td>Motor ${d.motor+1} / Hall ${d.hall+1}</td><td>${yn(d.dirOk)}</td><td>${yn(d.homed)}</td><td>${yn(d.calibrated)}</td></tr>`});
-  $('chk').innerHTML=c;
-  const rd=$('ready');rd.textContent=all?'READY: all checks done - copy the block below.':'Not ready yet: finish the checks marked "no" (block below shows current values).';rd.className=all?'ok':'warn';
+  const yn=v=>v?'<span class="ok">yes</span>':'<span class="warn">no</span>';
+  let c='<tr><th>Drum</th><th>Motor (STEP / DIR)</th><th>Hall sensor</th><th>Reverse</th><th>Window at home</th><th>Homed</th><th>Last magnet pass</th></tr>',changed=false;
+  S.drums.forEach(d=>{const ch=Math.abs(d.offset-d.hardOffset)>=0.005;changed=changed||ch;
+    c+=`<tr><td><b>${d.name}</b></td><td>Motor ${d.motor+1} (${STEPP[d.motor]} / ${DIRP[d.motor]})</td><td>Hall ${d.hall+1} (GPIO${HALLGPIO[d.hall]})</td>
+    <td>${d.reverse?'yes':'no'}</td><td>${d.hardOffset.toFixed(2)}${ch?' <span class="warn">&rarr; '+d.offset.toFixed(2)+' (calibrated, until restart)</span>':''}</td>
+    <td>${yn(d.homed)}</td><td>${d.lastErr===null?'-':(d.lastErr>0?'+':'')+d.lastErr+' steps'}</td></tr>`});
+  $('hc').innerHTML=c;
+  const rd=$('ready');rd.textContent=changed?'Calibration changed this session - copy the block below and paste it back to update the code.':'Same as the hard-coded values.';rd.className=changed?'warn':'ok';
   for(let k=0;k<3;k++){
     $('mp'+k).textContent=S.motorPos[k]+(S.motorRun[k]?' (moving)':'');
     dot('rh'+k,S.rawHall[k],'hot');$('rhs'+k).textContent=S.rawHall[k]?'MAGNET':'-';
@@ -1288,18 +1178,15 @@ void handleCmd() {
   if (a == "speed") {
     float s = constrain(server.arg("v").toFloat(), MIN_SPEED, MAX_SPEED);
     pushCmd(C_SPEED, -1, 0, s);
-    settingsDirty = true;
     return reply(true, "Speed " + String((int)s) + " steps/s");
   }
   if (a == "accel") {
     float s = constrain(server.arg("v").toFloat(), 100.0f, 20000.0f);
     pushCmd(C_ACCEL, -1, 0, s);
-    settingsDirty = true;
     return reply(true, "Acceleration " + String((int)s));
   }
   if (a == "facemode") {
     forwardOnly = server.arg("v") == "forward";
-    settingsDirty = true;
     logf("Face moves: %s", forwardOnly ? "forward only" : "shortest way");
     return reply(true, forwardOnly ? "Face moves forward only" : "Face moves take the shortest way");
   }
@@ -1308,7 +1195,6 @@ void handleCmd() {
     for (int k = 0; k < 4; k++) {
       if (m == LED_MODE_NAMES[k]) {
         ledMode = (LedMode)k;
-        settingsDirty = true;
         return reply(true, "LED " + m);
       }
     }
@@ -1317,29 +1203,6 @@ void handleCmd() {
   if (a == "clearerr") {
     clearError();
     return reply(true, "Error cleared");
-  }
-  if (a == "config") {
-    // cfg=motor,hall,reverse,offset,dirOk;... x3  (motor/hall 0-based)
-    Cmd c = {};
-    c.type = C_CONFIG;
-    String s = server.arg("cfg");
-    int start = 0;
-    for (int k = 0; k < 3; k++) {
-      int end = s.indexOf(';', start);
-      String part = end < 0 ? s.substring(start) : s.substring(start, end);
-      start = end + 1;
-      int m, h, r, v = 0;
-      float o;
-      if (sscanf(part.c_str(), "%d,%d,%d,%f,%d", &m, &h, &r, &o, &v) < 4 || m < 0 || m > 2 || h < 0 || h > 2)
-        return reply(false, "Bad settings");
-      o = fmodf(o, FACES);
-      if (o < 0) o += FACES;
-      c.cfg[k] = {(uint8_t)m, (uint8_t)h, r != 0, o, false, v != 0};
-      if (end < 0 && k < 2) return reply(false, "Bad settings");
-    }
-    if (!validMapping(c.cfg)) return reply(false, "Each drum needs a different motor and a different Hall sensor");
-    xQueueSend(cmdQueue, &c, 0);
-    return reply(true, "Settings applied and saved");
   }
   reply(false, "Unknown command");
 }
@@ -1376,14 +1239,13 @@ void handleStatus() {
   for (int d = 0; d < 3; d++) {
     const DrumSnap& o = s.d[d];
     if (d) j += ",";
-    j += "{\"name\":\""; j += DRUM_NAMES[d];
+    j += "{\"name\":\""; j += DRUMS[d].name;
     j += "\",\"weather\":"; j += d == WEATHER_DRUM ? "true" : "false";
     j += ",\"motor\":"; j += o.cfg.motor;
     j += ",\"hall\":"; j += o.cfg.hall;
     j += ",\"reverse\":"; j += o.cfg.reverse ? "true" : "false";
     j += ",\"offset\":"; j += String(o.cfg.offset, 3);
-    j += ",\"calibrated\":"; j += o.cfg.calibrated ? "true" : "false";
-    j += ",\"dirOk\":"; j += o.cfg.dirOk ? "true" : "false";
+    j += ",\"hardOffset\":"; j += String(DRUMS[d].windowAtHome, 3);
     j += ",\"pos\":"; j += o.pos;
     j += ",\"target\":"; j += o.target;
     j += ",\"running\":"; j += o.running ? "true" : "false";
@@ -1436,7 +1298,6 @@ void webTask(void*) {
     flushLogToSerial();
     handleSerialInput();
     printWatchLine();
-    saveIfDirty();
     delay(2);
   }
 }
@@ -1499,7 +1360,7 @@ void setup() {
   digitalWrite(PIXEL_POWER, HIGH);
 
   cmdQueue = xQueueCreate(24, sizeof(Cmd));
-  loadSettings();
+  loadConfig();
   logf("WoodMotors drum test - %ld steps/turn, %ld steps/face", STEPS_PER_REV, STEPS_PER_FACE);
 
   for (int m = 0; m < 3; m++) {
@@ -1510,8 +1371,8 @@ void setup() {
   for (int d = 0; d < 3; d++) {
     motors[drums[d].cfg.motor].setPinsInverted(drums[d].cfg.reverse);
     resetHallTracking(d);
-    logf("%s: motor %d, Hall %d (GPIO%d)%s, offset %.2f - not homed (assuming 0 / sun at the top)",
-         DRUM_NAMES[d], drums[d].cfg.motor + 1, drums[d].cfg.hall + 1, HALL_PINS[drums[d].cfg.hall],
+    logf("%s: motor %d, Hall %d (GPIO%d)%s, window at home %.2f - not homed (assuming 0 / sun at the top)",
+         DRUMS[d].name, drums[d].cfg.motor + 1, drums[d].cfg.hall + 1, HALL_PINS[drums[d].cfg.hall],
          drums[d].cfg.reverse ? ", reversed" : "", drums[d].cfg.offset);
   }
   updateSnapshot(true);

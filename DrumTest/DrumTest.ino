@@ -43,6 +43,14 @@
     blue blinking  connecting to Wi-Fi (startup)
 
   Button: short press = home all drums (also clears an error), hold 1.5 s = stop all.
+
+  Power: the motors are switched OFF (EN pin HIGH) half a second after every move
+  finishes, so they stay cool. They switch back on automatically for the next move.
+
+  Hard-coding later: the "Values to hard-code" box on the web page (or type
+  "export" in Serial Monitor) prints a ready-to-paste block with which motor and
+  sensor belong to each drum, directions and exact home/window positions, plus
+  a checklist of what has been confirmed. Hand that block back to Claude.
   LED (auto mode): lights while any Hall sensor sees a magnet or the button is held.
 */
 
@@ -88,7 +96,7 @@ const float HOME_SEARCH_REVS = 2.2f;          // give up homing after this many 
 const long  PASS_WARN_STEPS  = 8;             // magnet pass further off than this = warning
 
 const uint32_t HALL_DEBOUNCE_US = 1000;
-const uint32_t IDLE_RELEASE_MS  = 1000;       // with hold torque off, release motors after this
+const uint32_t IDLE_RELEASE_MS  = 500;        // motors switch off this long after the last move
 const uint32_t LONG_PRESS_MS    = 1500;
 const int      PIXEL_LEVEL      = 40;         // NeoPixel brightness 0..255
 
@@ -105,6 +113,8 @@ struct DrumCfg {
   uint8_t hall;     // 0..2 -> HALL_PINS
   bool    reverse;  // flip direction so "+" counts the window up
   float   offset;   // window face at position 0
+  bool    calibrated;   // offset set with Calibrate (not just the 2.5 default)
+  bool    dirOk;        // you ticked "direction checked" for this drum
 };
 
 enum Task : uint8_t { T_IDLE, T_MOVE, T_SPIN, T_HOME_SEEK, T_HOME_RETURN };
@@ -167,7 +177,6 @@ Preferences prefs;
 
 volatile float speed = DEFAULT_SPEED;
 volatile float accel = DEFAULT_ACCEL;
-volatile bool  holdTorque = true;
 volatile bool  forwardOnly = false;
 volatile bool  cfgDirty = false;        // loop changed the drum config -> web task saves it
 bool  settingsDirty = false;            // web side changed a setting -> save it
@@ -314,8 +323,11 @@ void applyConfig(const DrumCfg* c) {
   for (int d = 0; d < 3; d++) {
     Drum& dr = drums[d];
     bool moved = c[d].motor != dr.cfg.motor || c[d].hall != dr.cfg.hall || c[d].reverse != dr.cfg.reverse;
+    bool offsetChanged = fabsf(c[d].offset - dr.cfg.offset) > 0.001f;
     portENTER_CRITICAL(&lock);
+    bool calibrated = dr.cfg.calibrated && !moved && !offsetChanged;
     dr.cfg = c[d];
+    dr.cfg.calibrated = calibrated;
     portEXIT_CRITICAL(&lock);
     dr.task = T_IDLE;
     dr.targetFace = -1;
@@ -414,6 +426,7 @@ void processCommands() {
           if (off < 0) off += FACES;
           portENTER_CRITICAL(&lock);
           dr.cfg.offset = off;
+          dr.cfg.calibrated = true;
           portEXIT_CRITICAL(&lock);
           cfgDirty = true;
           faceName(d, c.i, name, sizeof(name));
@@ -498,10 +511,11 @@ void updateDrivers(bool anyRun) {
   static uint32_t lastRunMs = 0;
   uint32_t now = millis();
   if (anyRun) lastRunMs = now;
-  bool want = anyRun || holdTorque || now - lastRunMs < IDLE_RELEASE_MS;
+  bool want = anyRun || now - lastRunMs < IDLE_RELEASE_MS;
   if (want == driversOn) return;
   digitalWrite(EN_PIN, want ? LOW : HIGH);
   driversOn = want;
+  if (!want) logf("Motors switched off (idle)");
 }
 
 void updateSnapshot(bool force = false) {
@@ -567,14 +581,15 @@ void loadSettings() {
     snprintf(k, sizeof(k), "h%d", d); c[d].hall    = prefs.getUChar(k, d);
     snprintf(k, sizeof(k), "r%d", d); c[d].reverse = prefs.getBool(k, false);
     snprintf(k, sizeof(k), "o%d", d); c[d].offset  = prefs.getFloat(k, DEFAULT_OFFSET);
+    snprintf(k, sizeof(k), "c%d", d); c[d].calibrated = prefs.getBool(k, false);
+    snprintf(k, sizeof(k), "v%d", d); c[d].dirOk   = prefs.getBool(k, false);
   }
   if (!validMapping(c)) {
-    for (int d = 0; d < 3; d++) c[d] = {(uint8_t)d, (uint8_t)d, false, DEFAULT_OFFSET};
+    for (int d = 0; d < 3; d++) c[d] = {(uint8_t)d, (uint8_t)d, false, DEFAULT_OFFSET, false, false};
   }
   for (int d = 0; d < 3; d++) drums[d].cfg = c[d];
   speed       = constrain(prefs.getFloat("speed", DEFAULT_SPEED), MIN_SPEED, MAX_SPEED);
   accel       = constrain(prefs.getFloat("accel", DEFAULT_ACCEL), 100.0f, 20000.0f);
-  holdTorque  = prefs.getBool("hold", true);
   forwardOnly = prefs.getBool("fwd", false);
   ledMode     = (LedMode)min<uint8_t>(prefs.getUChar("led", LED_AUTO), LED_BLINK);
 }
@@ -590,10 +605,11 @@ void saveSettings() {
     snprintf(k, sizeof(k), "h%d", d); prefs.putUChar(k, c[d].hall);
     snprintf(k, sizeof(k), "r%d", d); prefs.putBool(k, c[d].reverse);
     snprintf(k, sizeof(k), "o%d", d); prefs.putFloat(k, c[d].offset);
+    snprintf(k, sizeof(k), "c%d", d); prefs.putBool(k, c[d].calibrated);
+    snprintf(k, sizeof(k), "v%d", d); prefs.putBool(k, c[d].dirOk);
   }
   prefs.putFloat("speed", speed);
   prefs.putFloat("accel", accel);
-  prefs.putBool("hold", holdTorque);
   prefs.putBool("fwd", forwardOnly);
   prefs.putUChar("led", ledMode);
   logf("Settings saved");
@@ -607,6 +623,67 @@ void saveIfDirty() {
   cfgDirty = false;
   settingsDirty = false;
   saveSettings();
+}
+
+// ============================================================================
+// Values to hard-code (web page "Values to hard-code" box and Serial "export")
+// ============================================================================
+String buildExport() {
+  Snapshot s = getSnapshot();
+  bool ready = true;
+  for (int d = 0; d < 3; d++) ready = ready && s.d[d].homed && s.d[d].cfg.dirOk && s.d[d].cfg.calibrated;
+
+  String o;
+  o.reserve(2600);
+  char line[220];
+  o += "// ===== WoodMotors drum settings (from DrumTest) =====\n";
+  o += ready ? "// STATUS: READY - every check below is yes.\n"
+             : "// STATUS: NOT READY - some checks below are still \"no\".\n";
+  snprintf(line, sizeof(line),
+           "// Geometry: %ld steps/turn (200 full steps x 1/8), %d faces, %ld steps/face.\n", STEPS_PER_REV, FACES,
+           STEPS_PER_FACE);
+  o += line;
+  o += "// Home = centre of the magnet, found from both magnet edges while turning \"+\".\n";
+  o += "// \"+\" = the direction that makes the window count up. EN pin 33 is shared (LOW = on).\n";
+  o += "// Face f is centred in the window at:  home + face0Steps + f * steps/face.\n";
+  o += "//\n// Checks:\n";
+  for (int d = 0; d < 3; d++) {
+    const DrumSnap& x = s.d[d];
+    char pass[24];
+    if (x.havePass) snprintf(pass, sizeof(pass), "%+ld steps", x.lastErr);
+    else snprintf(pass, sizeof(pass), "none yet");
+    snprintf(line, sizeof(line),
+             "//   %-8s direction checked: %-3s | homed: %-3s | window calibrated: %-3s | magnet %ld steps wide | last pass %s\n",
+             DRUM_NAMES[d], x.cfg.dirOk ? "yes" : "no", x.homed ? "yes" : "no", x.cfg.calibrated ? "yes" : "no",
+             x.lastWidth, pass);
+    o += line;
+  }
+  o += "\nstruct DrumConfig {\n"
+       "  const char* name;\n"
+       "  uint8_t stepPin, dirPin, hallPin;\n"
+       "  bool    reverse;       // flip DIR so \"+\" counts the window up\n"
+       "  float   windowAtHome;  // face in the window when the magnet is centred\n"
+       "  long    face0Steps;    // steps from home to face 0 centred in the window\n"
+       "};\n\n"
+       "const DrumConfig DRUMS[3] = {\n";
+  for (int d = 0; d < 3; d++) {
+    const DrumCfg& c = s.d[d].cfg;
+    long face0 = wrapSteps(-lroundf(c.offset * STEPS_PER_FACE) + STEPS_PER_REV / 2, STEPS_PER_REV) - STEPS_PER_REV / 2;
+    char nm[16];
+    snprintf(nm, sizeof(nm), "\"%s\",", DRUM_NAMES[d]);
+    snprintf(line, sizeof(line), "  {%-11s %2d, %2d, %2d, %-5s, %.2ff, %5ld},   // motor %d, Hall %d\n", nm,
+             STEP_PINS[c.motor], DIR_PINS[c.motor], HALL_PINS[c.hall], c.reverse ? "true" : "false", c.offset, face0,
+             c.motor + 1, c.hall + 1);
+    o += line;
+  }
+  o += "};\n";
+  o += "const char* WEATHER_FACES[10] = {\"Sun\", \"Partly cloudy\", \"Partly cloudy (night)\", \"Moon\", \"Snow\",\n"
+       "                                 \"Wind\", \"Fog\", \"Thunder\", \"Rain\", \"Cloudy\"};   // drum 3, face 0..9\n";
+  snprintf(line, sizeof(line), "const float SPEED = %.0f;   // steps/s that worked in testing\nconst float ACCEL = %.0f;   // steps/s^2\n",
+           (float)speed, (float)accel);
+  o += line;
+  o += "// ===== end =====\n";
+  return o;
 }
 
 // ============================================================================
@@ -734,9 +811,9 @@ void printStatus() {
                 s.rawHall[0] ? "MAGNET" : "-", s.rawHall[1] ? "MAGNET" : "-", s.rawHall[2] ? "MAGNET" : "-",
                 buttonPressed ? "PRESSED" : "released", (unsigned long)buttonCount, ledOn ? "on" : "off",
                 LED_MODE_NAMES[ledMode], pixelName);
-  Serial.printf("Speed %.0f steps/s | accel %.0f | face moves: %s | hold torque %s | drivers %s\n",
-                (float)speed, (float)accel, forwardOnly ? "forward only" : "shortest way", holdTorque ? "on" : "off",
-                s.drivers ? "ENABLED" : "off");
+  Serial.printf("Speed %.0f steps/s | accel %.0f | face moves: %s | motors %s\n",
+                (float)speed, (float)accel, forwardOnly ? "forward only" : "shortest way",
+                s.drivers ? "ON" : "off (idle)");
   if (hasError()) Serial.printf("ERROR: %s\n", errorText);
   Serial.println("------------------------------------------------------------------------------");
 }
@@ -764,6 +841,7 @@ void printHelp() {
     "  calib <drum> <0-9>     the window shows this face exactly now (sets the offset)\n"
     "  motor <1-3> <steps>    jog a raw motor (to find out which drum it turns)\n"
     "  map <drum> <motor 1-3> <hall 1-3> <reverse 0|1>   assign motor/sensor (swaps with the other drum)\n"
+    "  export                 print the values to hard-code (copy them back to Claude)\n"
     "  speed <steps/s>   accel <steps/s2>   led auto|on|off|blink   clear (error)   help");
 }
 
@@ -782,6 +860,7 @@ void handleSerialLine(char* line) {
 
   if (!strcmp(w0, "help") || !strcmp(w0, "?")) printHelp();
   else if (!strcmp(w0, "status")) printStatus();
+  else if (!strcmp(w0, "export")) Serial.print(buildExport());
   else if (!strcmp(w0, "watch")) { watchMode = !watchMode; Serial.printf("watch %s\n", watchMode ? "on" : "off"); }
   else if (!strcmp(w0, "stop")) pushCmd(C_STOP_ALL);
   else if (!strcmp(w0, "clear")) { clearError(); Serial.println("error cleared"); }
@@ -815,7 +894,9 @@ void handleSerialLine(char* line) {
     }
     c.cfg[d].motor = m;
     c.cfg[d].hall = h;
-    c.cfg[d].reverse = atoi(w4) != 0;
+    bool rev = atoi(w4) != 0;
+    if (rev != c.cfg[d].reverse) c.cfg[d].dirOk = false;
+    c.cfg[d].reverse = rev;
     xQueueSend(cmdQueue, &c, 0);
   } else {
     Serial.printf("Unknown command \"%s\" - type help\n", line);
@@ -919,10 +1000,10 @@ ol{margin:6px 0 0;padding-left:20px;color:var(--mute);font-size:13px}
     <input type="range" id="spd" min="50" max="3000" step="50" oninput="spdText(this.value)" onchange="cmd('a=speed&v='+this.value)">
     <div class="row"><span>Acceleration (steps/s&sup2;)</span><span><input type="number" id="acc" min="100" max="20000" step="100" onchange="cmd('a=accel&v='+this.value)"></span></div>
     <div class="row"><span>Face moves</span><span><select id="fm" onchange="cmd('a=facemode&v='+this.value)"><option value="shortest">shortest way</option><option value="forward">forward only</option></select></span></div>
-    <div class="row"><span>Hold torque when idle</span><span><input type="checkbox" id="hold" onchange="cmd('a=hold&v='+(this.checked?1:0))"></span></div>
+    <div class="row"><span>Motors</span><span><span class="dot" id="pwrd"></span><b id="pwr">-</b></span></div>
     <div class="btns"><button onclick="cmd('a=face&d=all&f=0')">All to face 0</button><button onclick="allFace()">All to face&hellip;</button>
       <button onclick="cmd('a=jog&d=all&steps='+R())">All +1 turn</button></div>
-    <p style="color:var(--mute);font-size:12px;margin:8px 0 0">Hold torque off lets the drums be turned by hand when idle, but then the assumed face can drift.</p>
+    <p style="color:var(--mute);font-size:12px;margin:8px 0 0">Motors switch off half a second after each move to stay cool. While off, the drums can be turned by hand, which makes the assumed face wrong until you home again.</p>
   </section>
 
   <section class="card">
@@ -939,7 +1020,7 @@ ol{margin:6px 0 0;padding-left:20px;color:var(--mute);font-size:13px}
 
   <section class="card wide">
     <h2>Setup: which motor &amp; sensor belongs to each drum <small>saved in flash</small></h2>
-    <table id="cfgt"><tr><th>Drum</th><th>Motor</th><th>Hall sensor</th><th>Reverse</th><th>Window face at home</th></tr></table>
+    <table id="cfgt"></table>
     <div class="btns"><button class="pri" onclick="saveCfg()">Apply &amp; save</button><button onclick="cfgLoaded=false">Reload from board</button></div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-top:12px">
       <div><b>Find the motors</b> &ndash; wiggle each one and see which drum turns
@@ -953,7 +1034,17 @@ ol{margin:6px 0 0;padding-left:20px;color:var(--mute);font-size:13px}
       <li>Apply, then press <b>+1 face</b> on each drum: the window must count <b>up</b> (3 &rarr; 4, sun &rarr; partly cloudy). If it counts down, tick Reverse and apply again.</li>
       <li>Home each drum. 0 / sun should end up centred at the top and the window should show between 2 and 3.</li>
       <li>If the window is a little off, jog until a face is exactly centred and use <b>Calibrate</b> on that drum.</li>
+      <li>When +1 face counts up correctly, tick <b>Direction checked</b> and apply.</li>
     </ol>
+  </section>
+
+  <section class="card wide">
+    <h2>Values to hard-code <small>copy this block back to Claude</small></h2>
+    <div id="ready" style="font-weight:600;margin-bottom:6px"></div>
+    <table id="chk"></table>
+    <div class="btns" style="margin:8px 0"><button class="pri" onclick="copyExport()">Copy block</button>
+      <span style="color:var(--mute);font-size:12px">&nbsp;Also available by typing <b>export</b> in Serial Monitor.</span></div>
+    <textarea id="exp" readonly spellcheck="false" style="width:100%;height:330px;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;background:#120f0c;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:8px"></textarea>
   </section>
 
   <section class="card">
@@ -1028,11 +1119,12 @@ function build(){
     </section>`;
   });
   $('drums').innerHTML=h;
-  let t='<tr><th>Drum</th><th>Motor</th><th>Hall sensor</th><th>Reverse</th><th>Window face at home</th></tr>';
+  let t='<tr><th>Drum</th><th>Motor</th><th>Hall sensor</th><th>Reverse</th><th>Window face at home</th><th>Direction checked</th></tr>';
   S.drums.forEach((d,i)=>{t+=`<tr><td><b>${d.name}</b></td>
     <td><select id="cm${i}">${opts(3,k=>'Motor '+(k+1)+' (STEP '+STEPP[k]+')',0)}</select></td>
     <td><select id="ch${i}">${opts(3,k=>'Hall '+(k+1)+' (GPIO'+HALLGPIO[k]+')',0)}</select></td>
-    <td><input type="checkbox" id="cr${i}"></td><td><input type="number" id="co${i}" step="0.05" min="0" max="9.99"></td></tr>`});
+    <td><input type="checkbox" id="cr${i}"></td><td><input type="number" id="co${i}" step="0.05" min="0" max="9.99"></td>
+    <td><input type="checkbox" id="cv${i}"> <small style="color:var(--mute)">+1 face counts up</small></td></tr>`});
   $('cfgt').innerHTML=t;
   let m='';for(let k=0;k<3;k++)m+=`<tr><td>Motor ${k+1} <small style="color:var(--mute)">STEP ${STEPP[k]} / DIR ${DIRP[k]}</small></td><td id="mp${k}"></td>
     <td><button onclick="cmd('a=motor&m=${k}&steps=-'+F())">&minus;1 face</button><button onclick="cmd('a=motor&m=${k}&steps='+F())">+1 face</button></td></tr>`;
@@ -1043,7 +1135,7 @@ function build(){
 }
 function jog(i,s){cmd('a=jog&d='+i+'&steps='+Math.round(s))}
 function saveCfg(){
-  let p=[];for(let i=0;i<3;i++)p.push([$('cm'+i).value,$('ch'+i).value,$('cr'+i).checked?1:0,$('co'+i).value||2.5].join(','));
+  let p=[];for(let i=0;i<3;i++)p.push([$('cm'+i).value,$('ch'+i).value,$('cr'+i).checked?1:0,$('co'+i).value||2.5,$('cv'+i).checked?1:0].join(','));
   cmd('a=config&cfg='+encodeURIComponent(p.join(';'))).then(()=>cfgLoaded=false);
 }
 function dot(id,on,cls){$(id).className='dot'+(on?' '+(cls||'on'):'')}
@@ -1058,7 +1150,8 @@ function render(){
   $('err').style.display=S.error?'block':'none';$('errtxt').textContent=S.error;
   $('drv').textContent='drivers '+(S.drivers?'ENABLED':'off');
   if(first){$('spd').value=S.speed;$('acc').value=S.accel;first=false}
-  spdText($('spd').value);$('hold').checked=S.hold;
+  spdText($('spd').value);
+  dot('pwrd',S.drivers,'hot');$('pwr').textContent=S.drivers?'ON (moving)':'off (idle, saving power)';
   if(document.activeElement!==$('fm'))$('fm').value=S.forwardOnly?'forward':'shortest';
   if(document.activeElement!==$('ledm'))$('ledm').value=S.led.mode;
   S.drums.forEach((d,i)=>{
@@ -1078,9 +1171,15 @@ function render(){
     if(d.lastErr===null){pe.textContent=d.homed?'no pass yet (do +1 turn)':'-';pe.className=''}
     else{pe.textContent=(d.lastErr>0?'+':'')+d.lastErr+' steps (magnet '+d.lastWidth+' steps wide)';pe.className=Math.abs(d.lastErr)>8?'bad':'ok'}
     $('off'+i).textContent=d.offset.toFixed(2)+' faces';
-    if(!cfgLoaded){$('cm'+i).value=d.motor;$('ch'+i).value=d.hall;$('cr'+i).checked=d.reverse;$('co'+i).value=d.offset.toFixed(2)}
+    if(!cfgLoaded){$('cm'+i).value=d.motor;$('ch'+i).value=d.hall;$('cr'+i).checked=d.reverse;$('co'+i).value=d.offset.toFixed(2);$('cv'+i).checked=d.dirOk}
   });
   cfgLoaded=true;
+  const yn=v=>v?'<span class="ok">yes</span>':'<span class="bad">no</span>';
+  let c='<tr><th>Drum</th><th>Motor &amp; sensor set</th><th>Direction checked</th><th>Homed (magnet found)</th><th>Window calibrated</th></tr>',all=true;
+  S.drums.forEach(d=>{all=all&&d.dirOk&&d.homed&&d.calibrated;
+    c+=`<tr><td><b>${d.name}</b></td><td>Motor ${d.motor+1} / Hall ${d.hall+1}</td><td>${yn(d.dirOk)}</td><td>${yn(d.homed)}</td><td>${yn(d.calibrated)}</td></tr>`});
+  $('chk').innerHTML=c;
+  const rd=$('ready');rd.textContent=all?'READY: all checks done - copy the block below.':'Not ready yet: finish the checks marked "no" (block below shows current values).';rd.className=all?'ok':'warn';
   for(let k=0;k<3;k++){
     $('mp'+k).textContent=S.motorPos[k]+(S.motorRun[k]?' (moving)':'');
     dot('rh'+k,S.rawHall[k],'hot');$('rhs'+k).textContent=S.rawHall[k]?'MAGNET':'-';
@@ -1104,7 +1203,10 @@ function poll(){
   fetch('/status').then(r=>r.json()).then(j=>{S=j;render();$('conn').textContent='live';$('conn').className=''})
   .catch(()=>{$('conn').textContent='no connection';$('conn').className='off'}).finally(()=>busy=false);
 }
-poll();setInterval(poll,300);
+function loadExport(){if(document.activeElement!==$('exp'))fetch('/export').then(r=>r.text()).then(t=>{if($('exp').value!==t)$('exp').value=t}).catch(()=>{})}
+function copyExport(){const e=$('exp');e.focus();e.select();let ok=false;try{ok=document.execCommand('copy')}catch(x){}
+  toast(ok?'Copied - paste it back to Claude':'Select the text and press Ctrl/Cmd+C',ok);e.blur()}
+poll();setInterval(poll,300);loadExport();setInterval(loadExport,2000);
 </script></body></html>)html";
 
 // ============================================================================
@@ -1195,12 +1297,6 @@ void handleCmd() {
     settingsDirty = true;
     return reply(true, "Acceleration " + String((int)s));
   }
-  if (a == "hold") {
-    holdTorque = v == 1;
-    settingsDirty = true;
-    logf("Hold torque %s", holdTorque ? "on" : "off");
-    return reply(true, holdTorque ? "Holding torque when idle" : "Motors released when idle");
-  }
   if (a == "facemode") {
     forwardOnly = server.arg("v") == "forward";
     settingsDirty = true;
@@ -1223,7 +1319,7 @@ void handleCmd() {
     return reply(true, "Error cleared");
   }
   if (a == "config") {
-    // cfg=motor,hall,reverse,offset;motor,hall,reverse,offset;motor,hall,reverse,offset  (0-based)
+    // cfg=motor,hall,reverse,offset,dirOk;... x3  (motor/hall 0-based)
     Cmd c = {};
     c.type = C_CONFIG;
     String s = server.arg("cfg");
@@ -1232,13 +1328,13 @@ void handleCmd() {
       int end = s.indexOf(';', start);
       String part = end < 0 ? s.substring(start) : s.substring(start, end);
       start = end + 1;
-      int m, h, r;
+      int m, h, r, v = 0;
       float o;
-      if (sscanf(part.c_str(), "%d,%d,%d,%f", &m, &h, &r, &o) != 4 || m < 0 || m > 2 || h < 0 || h > 2)
+      if (sscanf(part.c_str(), "%d,%d,%d,%f,%d", &m, &h, &r, &o, &v) < 4 || m < 0 || m > 2 || h < 0 || h > 2)
         return reply(false, "Bad settings");
       o = fmodf(o, FACES);
       if (o < 0) o += FACES;
-      c.cfg[k] = {(uint8_t)m, (uint8_t)h, r != 0, o};
+      c.cfg[k] = {(uint8_t)m, (uint8_t)h, r != 0, o, false, v != 0};
       if (end < 0 && k < 2) return reply(false, "Bad settings");
     }
     if (!validMapping(c.cfg)) return reply(false, "Each drum needs a different motor and a different Hall sensor");
@@ -1261,7 +1357,6 @@ void handleStatus() {
   j += ",\"host\":\""; j += HOSTNAME; j += "\"}";
   j += ",\"speed\":"; j += (int)speed;
   j += ",\"accel\":"; j += (int)accel;
-  j += ",\"hold\":"; j += holdTorque ? "true" : "false";
   j += ",\"forwardOnly\":"; j += forwardOnly ? "true" : "false";
   j += ",\"drivers\":"; j += s.drivers ? "true" : "false";
   j += ",\"stepsPerRev\":"; j += STEPS_PER_REV;
@@ -1287,6 +1382,8 @@ void handleStatus() {
     j += ",\"hall\":"; j += o.cfg.hall;
     j += ",\"reverse\":"; j += o.cfg.reverse ? "true" : "false";
     j += ",\"offset\":"; j += String(o.cfg.offset, 3);
+    j += ",\"calibrated\":"; j += o.cfg.calibrated ? "true" : "false";
+    j += ",\"dirOk\":"; j += o.cfg.dirOk ? "true" : "false";
     j += ",\"pos\":"; j += o.pos;
     j += ",\"target\":"; j += o.target;
     j += ",\"running\":"; j += o.running ? "true" : "false";
@@ -1424,6 +1521,7 @@ void setup() {
   server.on("/", []() { server.send(200, "text/html", PAGE); });
   server.on("/status", handleStatus);
   server.on("/cmd", handleCmd);
+  server.on("/export", []() { server.send(200, "text/plain; charset=utf-8", buildExport()); });
   server.begin();
   logf("Ready. Press the button (or click Home all) to home the drums. Type help in Serial Monitor.");
   flushLogToSerial();

@@ -14,10 +14,20 @@ Controller: Adafruit Feather ESP32 V2 with three TMC2209 drivers.
 - **Moving:** jog by 1 / 10 steps, a face or a turn; spin; stop.
 - **Homing:** finds the magnet and centres on it.
 - **Readings:** Hall sensor state and magnet-pass checks (how many steps off the expected position each pass of the magnet is, which catches skipped steps).
-- **Settings:** speed, acceleration, hold torque, button / LED / NeoPixel status.
+- **Settings:** speed and acceleration, plus button / LED / NeoPixel status.
+- **Power:** motors switch off half a second after every move, so they stay cool and don't waste power. They switch back on for the next move.
 - **Setup table:** choose which motor and Hall sensor belong to each drum, reverse direction, and the window offset. Saved in flash.
 
 **Serial Monitor:** the same event log, plus commands. Type `help`.
+
+**Hand-back for hard-coding:** the **Values to hard-code** box on the web page (or `export` in Serial Monitor) prints a ready-to-paste block. It covers:
+- the STEP / DIR / Hall pins for each drum
+- direction
+- the window offset at home
+- the steps from home to face 0
+- speed and acceleration
+
+A checklist says whether each drum has been direction-checked, homed and calibrated, and the block says READY when all three are yes for every drum.
 
 **Geometry:**
 - Position 0 is the magnet centred, with 0 / sun at the top.
